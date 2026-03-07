@@ -1,0 +1,10 @@
+# Secrets
+.env
+.enc
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local outputs
+licitacoes_cityboy_*.csv
