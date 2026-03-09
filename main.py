@@ -87,11 +87,12 @@ SLACK_CHANNEL_ID = _env("SLACK_CHANNEL_ID", "") or _env("channel_id", "")
 PIPEDRIVE_API_TOKEN = _env("PIPEDRIVE_API_TOKEN", "") or _env("API_KEY", "")
 PIPEDRIVE_BASE_URL = _env("PIPEDRIVE_BASE_URL", "") or _env("BASE_URL", "https://api.pipedrive.com/v1")
 PIPEDRIVE_LEAD_LABEL_AVISO_ID = _env("PIPEDRIVE_LEAD_LABEL_AVISO_ID", "")
+IA_DEBUG = _env("CITYBOY_IA_DEBUG", "1") in {"1", "true", "True", "yes", "on"}
 
 PESOS_SCORE = {"escopo_0_10": 0.30, "valor_0_10": 0.20, "tecnico_0_10": 0.15, "competitividade_0_10": 0.10, "prazo_0_10": 0.10, "risco_0_10": 0.15}
 
 CSV_COLUMNS = [
-    "motivo_desqualificacao_final", "fonte", "tipo_busca", "termo_encontrado", "titulo", "orgao", "local_uf", "objeto", "valor", "valor_raw", "valor_float", "price_threshold", "price_status", "data_publicacao", "data_fim_propostas", "link", "link_alternativo", "modalidade", "id_externo", "edital_fonte", "relevante_ia_inicial", "categoria_ia_inicial", "escopo_inicial", "motivo_ia_inicial", "relevante_ia_final", "confianca_score", "faltou_documento", "faltou_valor", "score_total_edital", "score_escopo", "score_valor", "score_tecnico", "score_competitividade", "score_prazo", "score_risco", "resumo_pontuacao", "consorcio", "qualificacao_tecnica", "prazo_execucao", "valor_unitario_obs", "especificacoes_obs", "motivos_impugnacao"
+    "motivo_desqualificacao_final", "fonte", "tipo_busca", "termo_encontrado", "titulo", "orgao", "local_uf", "objeto", "valor", "valor_raw", "valor_float", "price_threshold", "price_status", "aprovacao_tecnica", "aprovacao_financeira", "pendencia_comercial", "data_publicacao", "data_fim_propostas", "link", "link_alternativo", "modalidade", "id_externo", "edital_fonte", "relevante_ia_inicial", "categoria_ia_inicial", "escopo_inicial", "motivo_ia_inicial", "relevante_ia_final", "confianca_score", "faltou_documento", "faltou_valor", "score_total_edital", "score_escopo", "score_valor", "score_tecnico", "score_competitividade", "score_prazo", "score_risco", "resumo_pontuacao", "consorcio", "qualificacao_tecnica", "prazo_execucao", "valor_unitario_obs", "especificacoes_obs", "motivos_impugnacao"
 ]
 
 PROMPT_TRIAGEM = """Retorne JSON: {{\"relevante\":bool,\"categoria\":\"fotovoltaico|iluminacao_esportiva|cenica|outro\",\"escopo_0_10\":0-10,\"motivo\":\"...\"}}.\nRegras adicionais:\n- Nao considerar relevante locacao de luminarias/projetores para eventos.\n- Cenica relevante apenas para monumentos, pontes, predios, fachadas, marcos arquitetonicos e espacos urbanos permanentes.\n- Cenica para festa, show, decoracao temporaria, carnaval, natal/evento sazonal: nao relevante.\nFonte:{fonte}\nTitulo:{titulo}\nObjeto:{objeto}\nOrgao:{orgao}\nValor:{valor}\nLink:{link}"""
@@ -216,7 +217,7 @@ def llm_json(prompt: str, model: str, max_tokens: int = 900) -> Optional[dict]:
                     {"role": "system", "content": "Responda apenas JSON valido."},
                     {"role": "user", "content": prompt},
                 ],
-                max_completion_tokens=max_tokens,
+                max_tokens=max_tokens,
                 timeout=45,
             )
             if not resp.choices:
@@ -227,7 +228,9 @@ def llm_json(prompt: str, model: str, max_tokens: int = 900) -> Optional[dict]:
             parsed = _safe_json_loads(txt)
             if parsed:
                 return parsed
-        except Exception:
+        except Exception as e:
+            if IA_DEBUG:
+                print(f"[IA] Falha no modelo '{m}': {str(e)[:220]}")
             continue
     return None
 
@@ -364,9 +367,15 @@ def filtro_ia_objeto(rows: List[dict]) -> List[dict]:
 def _upd_price_status(r: Dict[str, Any]) -> None:
     th = _threshold_categoria(r.get("categoria_ia_inicial", "outro"))
     val = float(r.get("valor_float", 0) or 0)
+    fonte = str(r.get("fonte", "")).upper()
+    if fonte == "DOU":
+        # DOU costuma trazer apenas aviso/escopo. Valor nao participa da decisao financeira.
+        r["price_threshold"] = ""
+        r["price_status"] = "nao_aplicavel_dou"
+        return
     r["price_threshold"] = th
     if val <= 0:
-        r["price_status"] = "missing_value_provisional"
+        r["price_status"] = "missing_value"
     elif val >= th:
         r["price_status"] = "ok"
     else:
@@ -378,9 +387,15 @@ def filtro_preco_mecanico(rows: List[dict], sem_filtro_valor: bool = False) -> L
         _upd_price_status(r)
     if sem_filtro_valor:
         return rows
-    bypass_dou = sum(1 for r in rows if r.get("dou_aviso_objeto") and r.get("price_status") == "below_threshold")
-    kept = [r for r in rows if r.get("price_status") != "below_threshold" or r.get("dou_aviso_objeto")]
-    print(f"\n[Filtro 2] mantidos={len(kept)} removidos_preco={len(rows)-len(kept)} bypass_dou={bypass_dou} provisorios={sum(1 for r in kept if r.get('price_status')=='missing_value_provisional')}")
+    kept = [
+        r for r in rows
+        if r.get("price_status") != "below_threshold" or str(r.get("fonte", "")).upper() == "DOU"
+    ]
+    print(
+        f"\n[Filtro 2] mantidos={len(kept)} removidos_preco={len(rows)-len(kept)} "
+        f"sem_valor={sum(1 for r in kept if r.get('price_status')=='missing_value')} "
+        f"dou_na={sum(1 for r in kept if r.get('price_status')=='nao_aplicavel_dou')}"
+    )
     return kept
 
 
@@ -389,6 +404,10 @@ def enriquecer_documentos_e_valor(rows: List[dict], rapido: bool = False) -> Lis
         cityboy_core.enriquecer_editais(rows)
     for r in rows:
         if float(r.get("valor_float", 0) or 0) > 0:
+            _upd_price_status(r)
+            continue
+        if str(r.get("fonte", "")).upper() == "DOU":
+            # DOU tratado como escopo de aviso; nao inferir valor por regex de texto.
             _upd_price_status(r)
             continue
         val = 0.0
@@ -413,12 +432,10 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
         texto_edital = str(r.get("objeto", "") or "")[:2500]
 
     is_dou_aviso_objeto = bool(r.get("dou_aviso_objeto"))
-    parsed = {}
-    if not is_dou_aviso_objeto:
-        prompt = PROMPT_SCORE.format(
-            fonte=r.get("fonte", ""), categoria=r.get("categoria_ia_inicial", "outro"), titulo=(r.get("titulo", "") or "")[:300], orgao=(r.get("orgao", "") or "")[:300], local_uf=r.get("local_uf", ""), objeto=(r.get("objeto", "") or "")[:1200], valor=r.get("valor_raw", ""), modalidade=r.get("modalidade", ""), data_fim_propostas=r.get("data_fim_propostas", ""), link=r.get("link", ""), edital_fonte=r.get("edital_fonte", "nao_enriquecido"), texto_edital=texto_edital[:8000]
-        )
-        parsed = llm_json(prompt, MODEL_SCORE, 2500) or {}
+    prompt = PROMPT_SCORE.format(
+        fonte=r.get("fonte", ""), categoria=r.get("categoria_ia_inicial", "outro"), titulo=(r.get("titulo", "") or "")[:300], orgao=(r.get("orgao", "") or "")[:300], local_uf=r.get("local_uf", ""), objeto=(r.get("objeto", "") or "")[:1200], valor=r.get("valor_raw", ""), modalidade=r.get("modalidade", ""), data_fim_propostas=r.get("data_fim_propostas", ""), link=r.get("link", ""), edital_fonte=r.get("edital_fonte", "nao_enriquecido"), texto_edital=texto_edital[:8000]
+    )
+    parsed = llm_json(prompt, MODEL_SCORE, 2500) or {}
 
     if parsed:
         escopo = _to_score_0_10(parsed.get("escopo_0_10", 0))
@@ -438,14 +455,16 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
             escopo = 7.0
         if cat == "cenica" and any(k in txt for k in ["cenica", "rgb", "fachada", "monumento"]):
             escopo = 7.0
-        valor = 7.0 if str(r.get("price_status", "")) == "ok" else (4.5 if str(r.get("price_status", "")) == "missing_value_provisional" else 2.0)
+        ps_tmp = str(r.get("price_status", ""))
+        valor = 7.0 if ps_tmp == "ok" else (4.5 if ps_tmp in {"missing_value", "nao_aplicavel_dou"} else 2.0)
         tecnico = 6.0 if not faltou_documento else 4.0
         competitividade = 5.5
         prazo = 5.0
         risco = 5.0 if not faltou_documento else 4.0
         parsed = {"resumo": "fallback heuristico: IA indisponivel no momento"}
 
-    faltou_valor = float(r.get("valor_float", 0) or 0) <= 0
+    fonte_upper = str(r.get("fonte", "")).upper()
+    faltou_valor = float(r.get("valor_float", 0) or 0) <= 0 and fonte_upper != "DOU"
     ps = str(r.get("price_status", ""))
     dim_scores = {
         "escopo": escopo,
@@ -470,16 +489,25 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
         score_total = round(weighted / total_weight, 1)
     else:
         score_total = 0.0
-    if ps == "below_threshold":
-        rel = False
-    elif not faltou_documento:
-        rel = score_total >= SCORE_MINIMO and escopo >= ESCOPO_MINIMO_IA2
-    elif not faltou_valor:
-        rel = escopo >= ESCOPO_MINIMO_IA2 and ps == "ok"
-    else:
-        rel = escopo >= max(ESCOPO_MINIMO_IA2, 7)
     if is_dou_aviso_objeto:
-        rel = True
+        aprovacao_tecnica = escopo >= ESCOPO_MINIMO_IA2
+    elif not faltou_documento:
+        aprovacao_tecnica = score_total >= SCORE_MINIMO and escopo >= ESCOPO_MINIMO_IA2
+    elif not faltou_valor:
+        aprovacao_tecnica = escopo >= ESCOPO_MINIMO_IA2 and ps == "ok"
+    else:
+        aprovacao_tecnica = escopo >= max(ESCOPO_MINIMO_IA2, 7)
+
+    if fonte_upper == "DOU" or ps in {"nao_aplicavel_dou", "missing_value"}:
+        aprovacao_financeira = "pendente_sem_valor"
+    elif ps == "below_threshold":
+        aprovacao_financeira = "reprovado_valor"
+    elif ps == "ok":
+        aprovacao_financeira = "aprovado_valor"
+    else:
+        aprovacao_financeira = "pendente_sem_valor"
+
+    rel = bool(aprovacao_tecnica and aprovacao_financeira != "reprovado_valor")
 
     if not faltou_documento and not faltou_valor:
         conf = "alta"
@@ -488,10 +516,10 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
     else:
         conf = "media"
 
-    if is_dou_aviso_objeto:
-        motivo_final = "dou_aviso_objeto"
+    if rel and aprovacao_financeira == "pendente_sem_valor":
+        motivo_final = "aprovado_sem_valor"
     elif rel:
-        motivo_final = "aprovado"
+        motivo_final = "aprovado_completo"
     elif ps == "below_threshold":
         motivo_final = "valor_abaixo_limite"
     elif faltou_documento and faltou_valor:
@@ -508,7 +536,12 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
         "resumo_pontuacao": str(parsed.get("resumo", ""))[:500], "consorcio": str(parsed.get("consorcio", "nao_informado"))[:40],
         "qualificacao_tecnica": str(parsed.get("qualificacao_tecnica", "nao_informado"))[:300], "prazo_execucao": str(parsed.get("prazo_execucao", "nao_informado"))[:200],
         "valor_unitario_obs": str(parsed.get("valor_unitario_obs", "nao_informado"))[:300], "especificacoes_obs": str(parsed.get("especificacoes_obs", "nao_informado"))[:300], "motivos_impugnacao": str(parsed.get("motivos_impugnacao", "nao_informado"))[:300],
-        "faltou_documento": "SIM" if faltou_documento else "NAO", "faltou_valor": "SIM" if faltou_valor else "NAO", "confianca_score": conf, "relevante_ia_final": "SIM" if rel else "NAO", "motivo_desqualificacao_final": motivo_final,
+        "faltou_documento": "SIM" if faltou_documento else "NAO",
+        "faltou_valor": "SIM" if faltou_valor else "NAO",
+        "aprovacao_tecnica": "SIM" if aprovacao_tecnica else "NAO",
+        "aprovacao_financeira": aprovacao_financeira,
+        "pendencia_comercial": "SIM" if (rel and aprovacao_financeira == "pendente_sem_valor") else "NAO",
+        "confianca_score": conf, "relevante_ia_final": "SIM" if rel else "NAO", "motivo_desqualificacao_final": motivo_final,
     })
     return r
 
@@ -603,14 +636,16 @@ def _fmt_money(v: Any) -> str:
 
 def montar_mensagem_slack(aprovados: List[dict], di: datetime, df: datetime, docs: Dict[str, Any], counts: Dict[str, int], finais: List[dict]) -> str:
     cat = Counter(_categoria_normalizada(r.get("categoria_ia_inicial", "outro")) for r in finais)
-    miss_price = sum(1 for r in aprovados if r.get("price_status") == "missing_value_provisional")
+    miss_price = sum(1 for r in aprovados if r.get("price_status") in {"missing_value", "nao_aplicavel_dou"})
     miss_doc = sum(1 for r in aprovados if r.get("faltou_documento") == "SIM")
+    aprov_sem_valor = sum(1 for r in aprovados if str(r.get("pendencia_comercial", "NAO")) == "SIM")
     lines = [
         "*CityBoy Pipeline - Resumo*",
         f"Periodo: {di.strftime('%d/%m/%Y')} a {df.strftime('%d/%m/%Y')}",
         f"Coletados: {counts.get('coletados',0)} | Normalizados: {counts.get('normalizados',0)} | IA-1: {counts.get('ia1',0)} | Preco: {counts.get('preco',0)} | Finais: {len(aprovados)}",
         f"Cobertura docs: {docs.get('com_texto',0)}/{docs.get('total',0)}",
         f"Distribuicao: solar={cat.get('fotovoltaico',0)} | iluminacao_esportiva={cat.get('iluminacao_esportiva',0)} | cenica={cat.get('cenica',0)}",
+        f"Pendentes comerciais (sem valor): {aprov_sem_valor}",
         "",
         "*Ranking de aprovados*",
     ]
@@ -627,6 +662,8 @@ def montar_mensagem_slack(aprovados: List[dict], di: datetime, df: datetime, doc
             f"   {str(r.get('titulo',''))[:120]}",
             f"   {r.get('orgao','N/A')} | {r.get('local_uf','N/A')} | {r.get('modalidade','N/A')}",
             f"   Valor: {_fmt_money(r.get('valor_float',0))}",
+            f"   Aprovacao tecnica: {r.get('aprovacao_tecnica','NAO')} | financeira: {r.get('aprovacao_financeira','pendente_sem_valor')}",
+            f"   Escopo inicial: {r.get('escopo_inicial','0')} | Motivo triagem: {str(r.get('motivo_ia_inicial','N/A'))[:140]}",
             f"   Motivo: {str(r.get('resumo_pontuacao','N/A'))[:180]}",
             f"   Link: {r.get('link','')}",
             f"   Flags: {', '.join(flags) if flags else '-'}",
@@ -727,18 +764,36 @@ def _buscar_lead_por_key(key: str) -> Optional[str]:
 def _nota_texto(r: Dict[str, Any], key: str) -> str:
     return (
         f"DEDUP_KEY: {key}\n"
+        f"FONTE: {str(r.get('fonte','N/A')).upper()}\n"
+        f"TIPO_BUSCA: {r.get('tipo_busca','N/A')}\n"
+        f"TERMO_ENCONTRADO: {r.get('termo_encontrado','N/A')}\n"
+        f"TITULO: {r.get('titulo','N/A')}\n"
+        f"ORGAO: {r.get('orgao','N/A')}\n"
+        f"LOCAL_UF: {r.get('local_uf','N/A')}\n"
+        f"MODALIDADE: {r.get('modalidade','N/A')}\n"
+        f"DATA_PUBLICACAO: {r.get('data_publicacao','N/A')}\n"
+        f"DATA_FIM_PROPOSTAS: {r.get('data_fim_propostas','N/A')}\n"
+        f"ID_EXTERNO: {r.get('id_externo','N/A')}\n"
         f"CATEGORIA: {_categoria_normalizada(r.get('categoria_ia_inicial','outro'))}\n"
+        f"ESCOPO_INICIAL: {r.get('escopo_inicial','0')}\n"
+        f"MOTIVO_IA_INICIAL: {r.get('motivo_ia_inicial','N/A')}\n"
         f"Score total: {r.get('score_total_edital','0')}\n"
         f"Confianca: {r.get('confianca_score','N/A')}\n"
+        f"Aprovacao tecnica: {r.get('aprovacao_tecnica','NAO')}\n"
+        f"Aprovacao financeira: {r.get('aprovacao_financeira','pendente_sem_valor')}\n"
+        f"Pendencia comercial: {r.get('pendencia_comercial','NAO')}\n"
+        f"Motivo final: {r.get('motivo_desqualificacao_final','N/A')}\n"
         f"Price status: {r.get('price_status','N/A')}\n"
+        f"Price threshold: {r.get('price_threshold','N/A')}\n"
+        f"Edital fonte texto: {r.get('edital_fonte','N/A')}\n"
         f"Resumo: {r.get('resumo_pontuacao','N/A')}\n"
         f"Qualificacao tecnica: {r.get('qualificacao_tecnica','N/A')}\n"
         f"Consorcio: {r.get('consorcio','N/A')}\n"
         f"Prazo execucao: {r.get('prazo_execucao','N/A')}\n"
         f"Motivos impugnacao: {r.get('motivos_impugnacao','N/A')}\n"
+        f"Objeto: {str(r.get('objeto','N/A'))[:1500]}\n"
         f"Valor_float: {r.get('valor_float','0')}\n"
         f"Valor_raw: {r.get('valor_raw','N/A')}\n"
-        f"Data fim propostas: {r.get('data_fim_propostas','N/A')}\n"
         f"Faltou documento: {r.get('faltou_documento','NAO')}\n"
         f"Faltou valor: {r.get('faltou_valor','NAO')}\n"
         f"Link do edital: {r.get('link','')}"
@@ -900,7 +955,7 @@ def main() -> None:
     args = p.parse_args()
 
     if not OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY nao definido.")
+        print("[Aviso] OPENAI_API_KEY nao definido. Rodando em fallback heuristico.")
     if not args.sem_integracoes and (not SLACK_BOT_TOKEN or not SLACK_CHANNEL_ID or not PIPEDRIVE_API_TOKEN):
         raise RuntimeError("Variaveis de integracao ausentes (SLACK/PIPEDRIVE).")
 
