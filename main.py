@@ -657,8 +657,10 @@ def montar_mensagem_slack(aprovados: List[dict], di: datetime, df: datetime, doc
             flags.append("sem_valor")
         if r.get("faltou_documento") == "SIM" and r.get("relevante_ia_final") == "SIM":
             flags.append("aprovacao_por_escopo")
+        fonte = str(r.get("fonte", "N/A")).upper()
+        tipo_filtro = _categoria_normalizada(r.get("categoria_ia_inicial", "outro"))
         lines.extend([
-            f"{i}. {_categoria_normalizada(r.get('categoria_ia_inicial','outro'))} | score {r.get('score_total_edital','0')}",
+            f"{i}. [{fonte}] [{tipo_filtro}] | score {r.get('score_total_edital','0')}",
             f"   {str(r.get('titulo',''))[:120]}",
             f"   {r.get('orgao','N/A')} | {r.get('local_uf','N/A')} | {r.get('modalidade','N/A')}",
             f"   Valor: {_fmt_money(r.get('valor_float',0))}",
@@ -666,7 +668,7 @@ def montar_mensagem_slack(aprovados: List[dict], di: datetime, df: datetime, doc
             f"   Escopo inicial: {r.get('escopo_inicial','0')} | Motivo triagem: {str(r.get('motivo_ia_inicial','N/A'))[:140]}",
             f"   Motivo: {str(r.get('resumo_pontuacao','N/A'))[:180]}",
             f"   Link: {r.get('link','')}",
-            f"   Flags: {', '.join(flags) if flags else '-'}",
+            f"   Flags: {', '.join(flags) if flags else 'sem_alertas'}",
         ])
     lines.extend(["", "*Observacoes de risco*", f"Aprovados com valor ausente: {miss_price}", f"Aprovados sem documento: {miss_doc}"])
     return "\n".join(lines)
