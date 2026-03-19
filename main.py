@@ -89,14 +89,27 @@ PIPEDRIVE_BASE_URL = _env("PIPEDRIVE_BASE_URL", "") or _env("BASE_URL", "https:/
 PIPEDRIVE_LEAD_LABEL_AVISO_ID = _env("PIPEDRIVE_LEAD_LABEL_AVISO_ID", "")
 IA_DEBUG = _env("CITYBOY_IA_DEBUG", "1") in {"1", "true", "True", "yes", "on"}
 
-PESOS_SCORE = {"escopo_0_10": 0.30, "valor_0_10": 0.20, "tecnico_0_10": 0.15, "competitividade_0_10": 0.10, "prazo_0_10": 0.10, "risco_0_10": 0.15}
+PESOS_SCORE = {"escopo_0_10": 0.20, "valor_0_10": 0.20, "tecnico_0_10": 0.40, "competitividade_0_10": 0.20}
+
+SILICON_LIMITES = {
+    "solar_inversor_kw": 400.0,
+    "solar_modulos_kwp": 530.67,
+    "solar_multiplo_kw": 370.0,
+    "solar_solo_kwp": 424.27,
+    "solar_telhado_kwp": 106.4,
+    "solar_bateria_kwh": 5.0,
+    "iluminacao_publica_pontos": 14019.0,
+    "iluminacao_cenica_unidades": 1568.0,
+    "iluminacao_esportiva_unidades": 1420.0,
+    "spda_laudos": 1.0,
+}
 
 CSV_COLUMNS = [
     "motivo_desqualificacao_final", "fonte", "tipo_busca", "termo_encontrado", "titulo", "orgao", "local_uf", "objeto", "valor", "valor_raw", "valor_float", "price_threshold", "price_status", "aprovacao_tecnica", "aprovacao_financeira", "pendencia_comercial", "data_publicacao", "data_fim_propostas", "link", "link_alternativo", "modalidade", "id_externo", "edital_fonte", "relevante_ia_inicial", "categoria_ia_inicial", "escopo_inicial", "motivo_ia_inicial", "relevante_ia_final", "confianca_score", "faltou_documento", "faltou_valor", "score_total_edital", "score_escopo", "score_valor", "score_tecnico", "score_competitividade", "score_prazo", "score_risco", "resumo_pontuacao", "consorcio", "qualificacao_tecnica", "prazo_execucao", "valor_unitario_obs", "especificacoes_obs", "motivos_impugnacao"
 ]
 
 PROMPT_TRIAGEM = """Retorne JSON: {{\"relevante\":bool,\"categoria\":\"fotovoltaico|iluminacao_esportiva|cenica|outro\",\"escopo_0_10\":0-10,\"motivo\":\"...\"}}.\nRegras adicionais:\n- Nao considerar relevante locacao de luminarias/projetores para eventos.\n- Cenica relevante apenas para monumentos, pontes, predios, fachadas, marcos arquitetonicos e espacos urbanos permanentes.\n- Cenica para festa, show, decoracao temporaria, carnaval, natal/evento sazonal: nao relevante.\nFonte:{fonte}\nTitulo:{titulo}\nObjeto:{objeto}\nOrgao:{orgao}\nValor:{valor}\nLink:{link}"""
-PROMPT_SCORE = """Retorne JSON com escopo_0_10,valor_0_10,tecnico_0_10,competitividade_0_10,prazo_0_10,risco_0_10,consorcio,qualificacao_tecnica,prazo_execucao,valor_unitario_obs,especificacoes_obs,motivos_impugnacao,resumo.\nFonte:{fonte}\nCategoria:{categoria}\nTitulo:{titulo}\nOrgao:{orgao}\nLocal:{local_uf}\nObjeto:{objeto}\nValor:{valor}\nModalidade:{modalidade}\nData fim:{data_fim_propostas}\nLink:{link}\nFonte doc:{edital_fonte}\nTexto:{texto_edital}"""
+PROMPT_SCORE = """Retorne JSON com consorcio,qualificacao_tecnica,prazo_execucao,valor_unitario_obs,especificacoes_obs,motivos_impugnacao,resumo.\nAvalie em texto livre usando este padrao da Silicon:\n- Escopo pesa 20%: aderencia real a fotovoltaico, iluminacao esportiva ou cenica permanente.\n- Valor pesa 20%: minimo solar R$1.000.000, iluminacao esportiva/LED R$500.000, cenica R$50.000.\n- Tecnico pesa 40%: exigencias de atestado tecnico, necessidade de CAT, clareza/complexidade das especificacoes, exigencia de equipe/capacidade operacional, qualificacao tecnica compativel, coerencia entre objeto e capacidade da empresa, nivel de documentacao exigida na habilitacao.\n- Competitividade pesa 20%: quanto mais competitivo melhor; licitacao municipal tende a ser menos competitiva que orgaos maiores; exigencia de CAT muito alta reduz competitividade.\n- Para iluminacao, destaque se a obra e majoritariamente luminarias/LED.\n- Para solar, quanto mais especificacao de equipamento, melhor tecnicamente.\nLimites tecnicos comprovados da Silicon: solar ate 400 kW inversor e 530,67 kWp modulos; multiplos sistemas ate 370 kW; iluminacao publica ate 14.019 pontos; cenica ate 1.568 projetores; esportiva ate 1.420 luminarias.\nFonte:{fonte}\nCategoria:{categoria}\nTitulo:{titulo}\nOrgao:{orgao}\nLocal:{local_uf}\nObjeto:{objeto}\nValor:{valor}\nModalidade:{modalidade}\nData fim:{data_fim_propostas}\nLink:{link}\nFonte doc:{edital_fonte}\nTexto:{texto_edital}"""
 
 
 def parse_data(s: str) -> datetime:
@@ -155,6 +168,256 @@ def _threshold_categoria(c: str) -> float:
     if c2 == "cenica":
         return VALOR_MINIMO_CENICA
     return VALOR_MINIMO_ILUMINACAO
+
+
+def _texto_base_score(r: Dict[str, Any], texto_edital: str = "") -> str:
+    return cityboy_core.remover_acentos(
+        " ".join(
+            [
+                str(r.get("titulo", "") or ""),
+                str(r.get("objeto", "") or ""),
+                str(r.get("modalidade", "") or ""),
+                str(r.get("orgao", "") or ""),
+                texto_edital or "",
+            ]
+        ).lower()
+    )
+
+
+def _extrair_maior_numero_perto(texto: str, padroes: List[str]) -> float:
+    maior = 0.0
+    for padrao in padroes:
+        for m in re.finditer(padrao, texto, re.IGNORECASE):
+            trecho = m.group(1).replace(".", "").replace(",", ".")
+            try:
+                valor = float(trecho)
+            except Exception:
+                continue
+            if valor > maior:
+                maior = valor
+    return maior
+
+
+def _detectar_quantitativo_principal(cat: str, texto: str) -> Tuple[float, str]:
+    if cat == "fotovoltaico":
+        kwp = _extrair_maior_numero_perto(texto, [r"(\d+(?:[.,]\d+)?)\s*kwp", r"(\d+(?:[.,]\d+)?)\s*kw"])
+        return kwp, "kWp/kW"
+    if cat == "cenica":
+        qtd = _extrair_maior_numero_perto(texto, [r"(\d{1,3}(?:[.\s]\d{3})*|\d+)\s*(?:unidades|projetores|refletores|luminarias)"])
+        return qtd, "unidades"
+    qtd = _extrair_maior_numero_perto(texto, [r"(\d{1,3}(?:[.\s]\d{3})*|\d+)\s*(?:pontos|luminarias|luminarias led|projetores|refletores)"])
+    return qtd, "unidades"
+
+
+def _score_luminarias_ratio(texto: str) -> Tuple[float, str]:
+    luminarias = _extrair_maior_numero_perto(
+        texto,
+        [
+            r"(\d{1,3}(?:[.\s]\d{3})*|\d+)\s*(?:luminarias led|luminarias|projetores|refletores)",
+        ],
+    )
+    total_obra = _extrair_maior_numero_perto(
+        texto,
+        [
+            r"total(?:\s+da\s+obra|\s+de\s+itens?)?[^\d]{0,20}(\d{1,3}(?:[.\s]\d{3})*|\d+)\s*(?:itens|unidades|pontos|luminarias)",
+            r"(\d{1,3}(?:[.\s]\d{3})*|\d+)\s*(?:itens|unidades)\s+no\s+total",
+        ],
+    )
+    if luminarias <= 0:
+        return 0.0, "sem percentual de luminarias identificado"
+    if total_obra <= 0 or total_obra < luminarias:
+        total_obra = luminarias
+    ratio = min(1.0, luminarias / total_obra) if total_obra > 0 else 0.0
+    if ratio >= 0.95:
+        return 1.5, f"obra praticamente 100% luminarias/LED ({ratio * 100:.0f}%)"
+    if ratio >= 0.8:
+        return 1.0, f"obra majoritariamente luminarias/LED ({ratio * 100:.0f}%)"
+    if ratio >= 0.5:
+        return 0.3, f"obra parcialmente focada em luminarias/LED ({ratio * 100:.0f}%)"
+    return -0.7, f"luminarias representam parcela baixa da obra ({ratio * 100:.0f}%)"
+
+
+def _score_escopo_padrao(r: Dict[str, Any], texto_edital: str) -> float:
+    cat = _categoria_normalizada(r.get("categoria_ia_inicial", "outro"))
+    txt = _texto_base_score(r, texto_edital)
+    if cat == "outro":
+        return 0.0
+
+    score = 6.0
+    if cat == "fotovoltaico":
+        if any(k in txt for k in ["fotovolta", "energia solar", "usina solar", "minigeracao", "microgeracao"]):
+            score += 2.0
+        if any(k in txt for k in ["implantacao", "execucao", "fornecimento", "instalacao", "obra", "modernizacao"]):
+            score += 1.0
+    elif cat == "cenica":
+        if any(k in txt for k in ["cenica", "rgb", "fachada", "monumento", "ponte", "marco arquitetonico"]):
+            score += 2.0
+        if any(k in txt for k in ["permanente", "revitalizacao", "iluminacao arquitetonica"]):
+            score += 1.0
+    else:
+        if any(k in txt for k in ["iluminacao", "luminaria", "projetor", "refletor", "led"]):
+            score += 1.5
+        if any(k in txt for k in ["estadio", "arena", "quadra", "ginasio", "esportivo"]):
+            score += 1.5
+        elif "iluminacao publica" in txt:
+            score += 1.0
+        if any(k in txt for k in ["implantacao", "modernizacao", "execucao", "obra", "fornecimento"]):
+            score += 0.5
+
+    if any(k in txt for k in ["locacao", "decoracao temporaria", "evento", "show", "natal", "palco"]):
+        score -= 4.0
+    return _to_score_0_10(score)
+
+
+def _score_valor_padrao(r: Dict[str, Any]) -> float:
+    fonte = str(r.get("fonte", "")).upper()
+    valor = float(r.get("valor_float", 0) or 0)
+    if fonte == "DOU":
+        return 5.0
+    if valor <= 0:
+        return 0.0
+    piso = _threshold_categoria(r.get("categoria_ia_inicial", "outro"))
+    if piso <= 0:
+        return 5.0
+    razao = valor / piso
+    if razao >= 2.0:
+        return 10.0
+    if razao >= 1.5:
+        return 9.0
+    if razao >= 1.0:
+        return 8.0
+    if razao >= 0.75:
+        return 6.0
+    if razao >= 0.5:
+        return 4.0
+    if razao >= 0.25:
+        return 2.0
+    return 0.0
+
+
+def _score_tecnico_padrao(r: Dict[str, Any], texto_edital: str) -> Tuple[float, str]:
+    cat = _categoria_normalizada(r.get("categoria_ia_inicial", "outro"))
+    txt = _texto_base_score(r, texto_edital)
+    score = 3.0
+    notas: List[str] = []
+
+    has_atestado = "atestado" in txt or "capacidade tecnica" in txt
+    has_cat = " cat " in f" {txt} " or "certidao de acervo tecnico" in txt
+    has_cao = "cao" in txt or "acervo operacional" in txt
+    has_operacional = any(k in txt for k in ["equipe tecnica", "capacidade operacional", "disponibilidade de equipamentos", "responsavel tecnico", "quadro tecnico"])
+    has_vinculo = "vinculo" in txt or "comprovacao do profissional" in txt
+    has_doc_habil = any(k in txt for k in ["habilitacao", "qualificacao tecnica", "crea", "cau", "art", "planilha", "cronograma", "bdi", "vistoria"])
+    spec_hits = sum(1 for k in ["inversor", "modulo", "string box", "bateria", "projetor", "luminaria", "temperatura de cor", "fluxo luminoso", "eficiencia", "ip66", "dmx", "memorial descritivo"] if k in txt)
+
+    if has_atestado:
+        score += 1.5
+        notas.append("exige atestado tecnico")
+    if has_cat:
+        score += 1.5
+        notas.append("exige CAT")
+    if has_cao:
+        score += 0.5
+        notas.append("exige CAO/acervo operacional")
+    if has_operacional:
+        score += 1.0
+        notas.append("cobra equipe/capacidade operacional")
+    if has_vinculo:
+        score += 0.5
+        notas.append("cobra vinculo do RT")
+    if has_doc_habil:
+        score += 1.0
+        notas.append("habilitacao tecnica documentada")
+
+    if cat == "fotovoltaico":
+        if spec_hits >= 5:
+            score += 2.0
+            notas.append("solar com especificacao detalhada de equipamento")
+        elif spec_hits >= 3:
+            score += 1.0
+            notas.append("solar com especificacao tecnica razoavel")
+    elif cat == "cenica":
+        if spec_hits >= 4:
+            score += 1.5
+            notas.append("cenica com especificacoes claras")
+    else:
+        if spec_hits >= 4:
+            score += 1.0
+            notas.append("iluminacao com especificacoes claras")
+        bonus_luminarias, obs_luminarias = _score_luminarias_ratio(txt)
+        score += bonus_luminarias
+        if bonus_luminarias > 0:
+            notas.append(obs_luminarias)
+        elif bonus_luminarias < 0:
+            notas.append(obs_luminarias)
+
+    qtd_principal, unidade = _detectar_quantitativo_principal(cat, txt)
+    limite = 0.0
+    if cat == "fotovoltaico":
+        limite = SILICON_LIMITES["solar_modulos_kwp"]
+    elif cat == "cenica":
+        limite = SILICON_LIMITES["iluminacao_cenica_unidades"]
+    else:
+        if "iluminacao publica" in txt:
+            limite = SILICON_LIMITES["iluminacao_publica_pontos"]
+        elif any(k in txt for k in ["estadio", "arena", "quadra", "ginasio", "esportivo"]):
+            limite = SILICON_LIMITES["iluminacao_esportiva_unidades"]
+        else:
+            limite = SILICON_LIMITES["iluminacao_publica_pontos"]
+
+    if qtd_principal > 0 and limite > 0:
+        razao = qtd_principal / limite
+        if razao <= 0.6:
+            score += 1.5
+            notas.append(f"quantitativo compativel com acervo Silicon ({qtd_principal:g} {unidade})")
+        elif razao <= 1.0:
+            score += 0.8
+            notas.append(f"quantitativo no limite do acervo Silicon ({qtd_principal:g} {unidade})")
+        elif razao <= 1.2:
+            score -= 1.5
+            notas.append(f"quantitativo um pouco acima do acervo Silicon ({qtd_principal:g} {unidade})")
+        else:
+            score -= 3.0
+            notas.append(f"quantitativo acima da capacidade comprovada ({qtd_principal:g} {unidade})")
+
+    return _to_score_0_10(score), "; ".join(notas[:4]) or "sem exigencias tecnicas claras"
+
+
+def _score_competitividade_padrao(r: Dict[str, Any], texto_edital: str) -> Tuple[float, str]:
+    txt = _texto_base_score(r, texto_edital)
+    modalidade = cityboy_core.remover_acentos(str(r.get("modalidade", "") or "").lower())
+    fonte = str(r.get("fonte", "")).upper()
+    score = 5.0
+    notas: List[str] = []
+
+    if "pregao" in modalidade:
+        score += 2.0
+        notas.append("pregao tende a ser mais competitivo")
+    elif "concorrencia" in modalidade:
+        score -= 1.0
+        notas.append("concorrencia tende a ser menos competitiva")
+    elif any(k in modalidade for k in ["dispensa", "credenciamento"]):
+        score += 0.5
+
+    if any(k in txt for k in ["municipio de", "prefeitura", "municipal"]):
+        score += 1.5
+        notas.append("orgao municipal")
+    elif any(k in txt for k in ["governo do estado", "secretaria de estado", "companhia", "porto", "aeroporto", "universidade federal", "ministerio"]):
+        score -= 1.0
+        notas.append("orgao maior ou mais concorrido")
+
+    if "cat" in txt or "certidao de acervo tecnico" in txt:
+        score -= 1.5
+        notas.append("CAT reduz competitividade")
+    if "cao" in txt or "acervo operacional" in txt:
+        score -= 0.5
+    if any(k in txt for k in ["garantia de proposta", "vistoria obrigatoria", "capital social minimo"]):
+        score -= 1.0
+        notas.append("habilitacao mais pesada")
+
+    if fonte == "DOU":
+        score -= 0.5
+
+    return _to_score_0_10(score), "; ".join(notas[:4]) or "competitividade neutra"
 
 
 def _fora_escopo_silicon(titulo: str, objeto: str) -> Optional[str]:
@@ -385,18 +648,13 @@ def _upd_price_status(r: Dict[str, Any]) -> None:
 def filtro_preco_mecanico(rows: List[dict], sem_filtro_valor: bool = False) -> List[dict]:
     for r in rows:
         _upd_price_status(r)
-    if sem_filtro_valor:
-        return rows
-    kept = [
-        r for r in rows
-        if r.get("price_status") != "below_threshold" or str(r.get("fonte", "")).upper() == "DOU"
-    ]
     print(
-        f"\n[Filtro 2] mantidos={len(kept)} removidos_preco={len(rows)-len(kept)} "
-        f"sem_valor={sum(1 for r in kept if r.get('price_status')=='missing_value')} "
-        f"dou_na={sum(1 for r in kept if r.get('price_status')=='nao_aplicavel_dou')}"
+        f"\n[Filtro 2] sem corte mecanico de valor | total={len(rows)} "
+        f"sem_valor={sum(1 for r in rows if r.get('price_status')=='missing_value')} "
+        f"dou_na={sum(1 for r in rows if r.get('price_status')=='nao_aplicavel_dou')} "
+        f"abaixo_piso={sum(1 for r in rows if r.get('price_status')=='below_threshold')}"
     )
-    return kept
+    return rows
 
 
 def enriquecer_documentos_e_valor(rows: List[dict], rapido: bool = False) -> List[dict]:
@@ -436,31 +694,13 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
         fonte=r.get("fonte", ""), categoria=r.get("categoria_ia_inicial", "outro"), titulo=(r.get("titulo", "") or "")[:300], orgao=(r.get("orgao", "") or "")[:300], local_uf=r.get("local_uf", ""), objeto=(r.get("objeto", "") or "")[:1200], valor=r.get("valor_raw", ""), modalidade=r.get("modalidade", ""), data_fim_propostas=r.get("data_fim_propostas", ""), link=r.get("link", ""), edital_fonte=r.get("edital_fonte", "nao_enriquecido"), texto_edital=texto_edital[:8000]
     )
     parsed = llm_json(prompt, MODEL_SCORE, 2500) or {}
-
-    if parsed:
-        escopo = _to_score_0_10(parsed.get("escopo_0_10", 0))
-        valor = _to_score_0_10(parsed.get("valor_0_10", 0))
-        tecnico = _to_score_0_10(parsed.get("tecnico_0_10", 0))
-        competitividade = _to_score_0_10(parsed.get("competitividade_0_10", 0))
-        prazo = _to_score_0_10(parsed.get("prazo_0_10", 0))
-        risco = _to_score_0_10(parsed.get("risco_0_10", 0))
-    else:
-        # fallback mecanico quando IA nao retorna JSON (evita score zerado em lote inteiro)
-        txt = cityboy_core.remover_acentos(f"{r.get('titulo','')} {r.get('objeto','')}".lower())
-        cat = _categoria_normalizada(r.get("categoria_ia_inicial", "outro"))
-        escopo = 6.5 if cat in {"fotovoltaico", "iluminacao_esportiva", "cenica"} else 4.0
-        if cat == "fotovoltaico" and any(k in txt for k in ["usina", "fotovolta", "energia solar"]):
-            escopo = 7.5
-        if cat == "iluminacao_esportiva" and any(k in txt for k in ["estadio", "arena", "quadra", "ginasio", "porto", "aeroporto"]):
-            escopo = 7.0
-        if cat == "cenica" and any(k in txt for k in ["cenica", "rgb", "fachada", "monumento"]):
-            escopo = 7.0
-        ps_tmp = str(r.get("price_status", ""))
-        valor = 7.0 if ps_tmp == "ok" else (4.5 if ps_tmp in {"missing_value", "nao_aplicavel_dou"} else 2.0)
-        tecnico = 6.0 if not faltou_documento else 4.0
-        competitividade = 5.5
-        prazo = 5.0
-        risco = 5.0 if not faltou_documento else 4.0
+    escopo = _score_escopo_padrao(r, texto_edital)
+    valor = _score_valor_padrao(r)
+    tecnico, tecnico_obs = _score_tecnico_padrao(r, texto_edital)
+    competitividade, competitividade_obs = _score_competitividade_padrao(r, texto_edital)
+    prazo = 0.0
+    risco = 0.0
+    if not parsed:
         parsed = {"resumo": "fallback heuristico: IA indisponivel no momento"}
 
     fonte_upper = str(r.get("fonte", "")).upper()
@@ -471,16 +711,12 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
         "valor": valor,
         "tecnico": tecnico,
         "competitividade": competitividade,
-        "prazo": prazo,
-        "risco": risco,
     }
     dim_available = {
-        "escopo": not faltou_documento,
+        "escopo": True,
         "valor": not faltou_valor,
-        "tecnico": not faltou_documento,
-        "competitividade": not faltou_documento,
-        "prazo": not faltou_documento,
-        "risco": not faltou_documento,
+        "tecnico": True,
+        "competitividade": True,
     }
     used_dims = [dim for dim, ok in dim_available.items() if ok]
     total_weight = sum(PESOS_SCORE.get(f"{dim}_0_10", 0.0) for dim in used_dims)
@@ -491,12 +727,8 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
         score_total = 0.0
     if is_dou_aviso_objeto:
         aprovacao_tecnica = escopo >= ESCOPO_MINIMO_IA2
-    elif not faltou_documento:
-        aprovacao_tecnica = score_total >= SCORE_MINIMO and escopo >= ESCOPO_MINIMO_IA2
-    elif not faltou_valor:
-        aprovacao_tecnica = escopo >= ESCOPO_MINIMO_IA2 and ps == "ok"
     else:
-        aprovacao_tecnica = escopo >= max(ESCOPO_MINIMO_IA2, 7)
+        aprovacao_tecnica = escopo >= ESCOPO_MINIMO_IA2 and tecnico >= 6.0
 
     if fonte_upper == "DOU" or ps in {"nao_aplicavel_dou", "missing_value"}:
         aprovacao_financeira = "pendente_sem_valor"
@@ -507,7 +739,7 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
     else:
         aprovacao_financeira = "pendente_sem_valor"
 
-    rel = bool(aprovacao_tecnica and aprovacao_financeira != "reprovado_valor")
+    rel = bool(score_total >= SCORE_MINIMO)
 
     if not faltou_documento and not faltou_valor:
         conf = "alta"
@@ -518,8 +750,12 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
 
     if rel and aprovacao_financeira == "pendente_sem_valor":
         motivo_final = "aprovado_sem_valor"
+    elif rel and aprovacao_financeira == "reprovado_valor":
+        motivo_final = "aprovado_por_score_valor_baixo"
     elif rel:
         motivo_final = "aprovado_completo"
+    elif score_total < SCORE_MINIMO:
+        motivo_final = "score_abaixo_minimo"
     elif ps == "below_threshold":
         motivo_final = "valor_abaixo_limite"
     elif faltou_documento and faltou_valor:
@@ -531,11 +767,23 @@ def _pontuar_single(r: Dict[str, Any]) -> Dict[str, Any]:
     else:
         motivo_final = "score_abaixo_minimo"
 
+    resumo_partes = [
+        f"escopo={escopo:.1f}/10",
+        f"valor={valor:.1f}/10",
+        f"tecnico={tecnico:.1f}/10",
+        f"competitividade={competitividade:.1f}/10",
+        f"tecnico_obs={tecnico_obs}",
+        f"competitividade_obs={competitividade_obs}",
+    ]
+    resumo_ia = str(parsed.get("resumo", "")).strip()
+    if resumo_ia:
+        resumo_partes.append(f"ia={resumo_ia[:180]}")
+
     r.update({
         "score_total_edital": score_total, "score_escopo": escopo, "score_valor": valor, "score_tecnico": tecnico, "score_competitividade": competitividade, "score_prazo": prazo, "score_risco": risco,
-        "resumo_pontuacao": str(parsed.get("resumo", ""))[:500], "consorcio": str(parsed.get("consorcio", "nao_informado"))[:40],
-        "qualificacao_tecnica": str(parsed.get("qualificacao_tecnica", "nao_informado"))[:300], "prazo_execucao": str(parsed.get("prazo_execucao", "nao_informado"))[:200],
-        "valor_unitario_obs": str(parsed.get("valor_unitario_obs", "nao_informado"))[:300], "especificacoes_obs": str(parsed.get("especificacoes_obs", "nao_informado"))[:300], "motivos_impugnacao": str(parsed.get("motivos_impugnacao", "nao_informado"))[:300],
+        "resumo_pontuacao": " | ".join(resumo_partes)[:500], "consorcio": str(parsed.get("consorcio", "nao_informado"))[:40],
+        "qualificacao_tecnica": str(parsed.get("qualificacao_tecnica", tecnico_obs or "nao_informado"))[:300], "prazo_execucao": str(parsed.get("prazo_execucao", "nao_informado"))[:200],
+        "valor_unitario_obs": str(parsed.get("valor_unitario_obs", "nao_informado"))[:300], "especificacoes_obs": str(parsed.get("especificacoes_obs", tecnico_obs or "nao_informado"))[:300], "motivos_impugnacao": str(parsed.get("motivos_impugnacao", competitividade_obs or "nao_informado"))[:300],
         "faltou_documento": "SIM" if faltou_documento else "NAO",
         "faltou_valor": "SIM" if faltou_valor else "NAO",
         "aprovacao_tecnica": "SIM" if aprovacao_tecnica else "NAO",
@@ -555,8 +803,8 @@ def pontuar_e_decidir_final(rows: List[dict]) -> List[dict]:
                 f.result()
             except Exception:
                 pass
-    ok = [r for r in rows if r.get("relevante_ia_final") == "SIM"]
-    print(f"  [IA-2] aprovados={len(ok)} demais={len(rows)-len(ok)}")
+    ok = [r for r in rows if float(r.get("score_total_edital", 0) or 0) >= SCORE_MINIMO]
+    print(f"  [IA-2] score>={SCORE_MINIMO:.0f} => {len(ok)} | score<{SCORE_MINIMO:.0f} => {len(rows)-len(ok)}")
     return rows
 
 
@@ -642,7 +890,7 @@ def montar_mensagem_slack(aprovados: List[dict], di: datetime, df: datetime, doc
     lines = [
         "*CityBoy Pipeline - Resumo*",
         f"Periodo: {di.strftime('%d/%m/%Y')} a {df.strftime('%d/%m/%Y')}",
-        f"Coletados: {counts.get('coletados',0)} | Normalizados: {counts.get('normalizados',0)} | IA-1: {counts.get('ia1',0)} | Preco: {counts.get('preco',0)} | Finais: {len(aprovados)}",
+        f"Coletados: {counts.get('coletados',0)} | Normalizados: {counts.get('normalizados',0)} | IA-1 Escopo: {counts.get('ia1',0)} | IA-2 Pontuados: {counts.get('ia2',0)} | Finais>=60: {len(aprovados)}",
         f"Cobertura docs: {docs.get('com_texto',0)}/{docs.get('total',0)}",
         f"Distribuicao: solar={cat.get('fotovoltaico',0)} | iluminacao_esportiva={cat.get('iluminacao_esportiva',0)} | cenica={cat.get('cenica',0)}",
         f"Pendentes comerciais (sem valor): {aprov_sem_valor}",
@@ -864,7 +1112,7 @@ def rodar_pipeline(data_ini: datetime, data_fim: datetime, rapido: bool = False,
     print("=" * 80)
     print("CITYBOY ORCHESTRATOR (DOU + PNCP + PCP | 3 filtros)")
     print(f"Periodo: {data_ini.strftime('%d/%m/%Y')} a {data_fim.strftime('%d/%m/%Y')}")
-    print(f"Filtro preco mecanico: {'OFF' if sem_filtro_valor else 'ON'}")
+    print("Filtro mecanico de valor: OFF (pipeline usa apenas nome + IA-1 + IA-2 + score final)")
     print(f"Enriquecimento docs: {'OFF (--rapido)' if rapido else 'ON'}")
     print(f"Integracoes: {'OFF (--sem-integracoes)' if sem_integracoes else 'ON'}")
     print("=" * 80)
@@ -876,13 +1124,13 @@ def rodar_pipeline(data_ini: datetime, data_fim: datetime, rapido: bool = False,
         print(f"[Coleta] Registros sem link descartados: {sem_link}")
     base = cityboy_core.dedup_e_filtrar(norm, filtrar_valor=False)
     ia1 = filtro_ia_objeto(base)
-    preco = filtro_preco_mecanico(ia1, sem_filtro_valor=sem_filtro_valor)
-    enri = enriquecer_documentos_e_valor(preco, rapido=rapido)
+    pos_nome = filtro_preco_mecanico(ia1, sem_filtro_valor=sem_filtro_valor)
+    enri = enriquecer_documentos_e_valor(pos_nome, rapido=rapido)
     docs = auditar_cobertura_docs(enri)
     finais = pontuar_e_decidir_final(enri)
-    aprov = [r for r in finais if r.get("relevante_ia_final") == "SIM"]
+    aprov = [r for r in finais if float(r.get("score_total_edital", 0) or 0) >= SCORE_MINIMO]
 
-    counts = {"coletados": len(coletados), "normalizados": len(norm), "ia1": len(ia1), "preco": len(preco)}
+    counts = {"coletados": len(coletados), "normalizados": len(norm), "ia1": len(ia1), "ia2": len(finais)}
     csv_path = salvar_csv(finais, data_ini, data_fim)
     csv_geral = atualizar_csv_geral(finais)
 
@@ -896,16 +1144,27 @@ def rodar_pipeline(data_ini: datetime, data_fim: datetime, rapido: bool = False,
         print("[Integracoes] Slack/Pipedrive pulados por parametro.")
 
     elapsed = time.time() - t0
-    print(f"\n[Resumo] Coletados={len(coletados)} | Base={len(base)} | IA1={len(ia1)} | Preco={len(preco)} | Final aprovados={len(aprov)}")
+    print(f"\n[Resumo] Coletados={len(coletados)} | Base={len(base)} | IA1={len(ia1)} | IA2={len(finais)} | Final score>={SCORE_MINIMO:.0f}={len(aprov)}")
     print(f"[Resumo] Tempo total: {elapsed:.0f}s")
     print("=" * 80)
 
-    return {"coletados": len(coletados), "base": len(base), "ia1": len(ia1), "preco": len(preco), "aprovados": len(aprov), "csv": csv_path, "csv_geral": csv_geral, "docs": docs}
+    return {"coletados": len(coletados), "base": len(base), "ia1": len(ia1), "ia2": len(finais), "aprovados": len(aprov), "csv": csv_path, "csv_geral": csv_geral, "docs": docs}
+
+
+def _intervalo_schedule_agora(agora: Optional[datetime] = None) -> Tuple[datetime, datetime]:
+    agora = agora or datetime.now()
+    hoje = normalizar_dia(agora)
+    if hoje.weekday() == 0:
+        data_ini = hoje - timedelta(days=3)
+        data_fim = hoje - timedelta(days=1)
+        return normalizar_dia(data_ini), fim_do_dia(data_fim)
+    ontem = hoje - timedelta(days=1)
+    return normalizar_dia(ontem), fim_do_dia(ontem)
 
 
 def executar_dia_anterior(rapido: bool, sem_filtro_valor: bool, sem_integracoes: bool) -> Dict[str, Any]:
-    ontem = normalizar_dia(datetime.now() - timedelta(days=1))
-    return rodar_pipeline(ontem, fim_do_dia(ontem), rapido=rapido, sem_filtro_valor=sem_filtro_valor, sem_integracoes=sem_integracoes)
+    data_ini, data_fim = _intervalo_schedule_agora()
+    return rodar_pipeline(data_ini, data_fim, rapido=rapido, sem_filtro_valor=sem_filtro_valor, sem_integracoes=sem_integracoes)
 
 
 def _schedule_times(horario: str) -> List[str]:
@@ -977,4 +1236,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

@@ -21,6 +21,7 @@ Uso:
 """
 import argparse
 import csv
+import html
 import json
 import os
 import re
@@ -101,6 +102,15 @@ HEADERS = {
         "Chrome/125.0.0.0 Safari/537.36"
     ),
 }
+
+GENERIC_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "User-Agent": HEADERS["User-Agent"],
+    "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+}
+
+LICITANET_MAX_PAGES = 8
+BLL_MAX_ITEMS = 40
 
 # ─ Termos de busca por fonte ────────────────────────────────────────────────
 
@@ -313,6 +323,32 @@ def safe_str(val: Any) -> str:
     if val is None:
         return ""
     return str(val).strip()
+
+
+def texto_relacionado_termos(texto: str) -> bool:
+    if not texto:
+        return False
+    norm = remover_acentos(texto.lower())
+    for kw in DOU_KEYWORDS:
+        token = remover_acentos(kw["kw"].lower()).strip()
+        if not token:
+            continue
+        if " " in token:
+            if token in norm:
+                return True
+        else:
+            if re.search(rf"\b{re.escape(token)}\b", norm):
+                return True
+    return False
+
+
+def _parse_date_flexible(texto: str, formatos: List[str]) -> Optional[datetime]:
+    for fmt in formatos:
+        try:
+            return datetime.strptime(texto.strip(), fmt)
+        except Exception:
+            continue
+    return None
 
 def pncp_link_from_id(id_pncp: str) -> str:
     m = re.match(r'(\d+)-\d+-(\d+)/(\d+)', id_pncp)
@@ -1202,6 +1238,258 @@ def fetch_querido_diario(data_ini: datetime, data_fim: datetime) -> List[dict]:
     return deduped
 
 
+# ── Fonte 6: Licitanet ─────────────────────────────────────────────────────
+
+def _extract_licitanet_page_data(page: str = "1", path: str = "sessao-publica") -> Optional[dict]:
+    page = str(page or "1")
+    url = f"https://licitanet.com.br/{path}" if page == "1" else f"https://licitanet.com.br/{path}?page={page}"
+    resp = requests.get(url, headers=GENERIC_HEADERS, timeout=45)
+    resp.raise_for_status()
+    match = re.search(r'<div id="app"[^>]*data-page="([^"]+)"', resp.text)
+    if not match:
+        return None
+    raw = html.unescape(match.group(1))
+    return json.loads(raw)
+
+
+def fetch_licitanet(data_ini: datetime, data_fim: datetime) -> List[dict]:
+    """Licitanet - feed público de sessão pública paginado via Inertia."""
+    tprint("\n[Licitanet] Buscando feed público (sessão pública)...")
+    resultados: List[dict] = []
+
+    for page in range(1, LICITANET_MAX_PAGES + 1):
+        try:
+            payload = _extract_licitanet_page_data(str(page), "sessao-publica")
+        except Exception as e:
+            tprint(f"  [ERRO Licitanet página {page}] {e}")
+            break
+
+        publications = (((payload or {}).get("props") or {}).get("publications") or {})
+        items = publications.get("data", [])
+        if not items:
+            break
+
+        if page == 1:
+            meta = publications.get("meta", {}) or {}
+            tprint(f"  Licitanet: {meta.get('total', '?')} processos públicos")
+
+        stop_early = False
+        for item in items:
+            titulo = safe_str(item.get("description", ""))
+            texto_busca = " ".join([
+                safe_str(item.get("description", "")),
+                safe_str(item.get("buyer", "")),
+                safe_str(item.get("acquisition", "")),
+                safe_str(item.get("disputeModeText", "")),
+            ])
+            if not texto_relacionado_termos(texto_busca):
+                continue
+
+            dt_pub = _parse_date_flexible(safe_str(item.get("datPublication", "")), ["%d/%m/%Y %H:%M:%S"])
+            if dt_pub:
+                if dt_pub < data_ini:
+                    stop_early = True
+                    break
+                if dt_pub > data_fim:
+                    continue
+
+            notices = item.get("notices", []) or []
+            edital_link = ""
+            if notices:
+                edital_link = safe_str(notices[0].get("link", ""))
+            visitor_link = safe_str(item.get("visitorDisputeRoom", ""))
+            link = edital_link or visitor_link or "https://licitanet.com.br/sessao-publica"
+
+            tipo = inferir_tipo_busca(
+                safe_str(item.get("description", "")),
+                safe_str(item.get("acquisition", "")),
+                "iluminacao",
+            )
+            local = f"{safe_str(item.get('city', ''))}/{safe_str(item.get('uf', ''))}".strip("/")
+            dt_fim = _parse_date_flexible(safe_str(item.get("datStartSession", "")), ["%d/%m/%Y %H:%M:%S"])
+
+            resultados.append({
+                "fonte": "Licitanet",
+                "tipo_busca": tipo,
+                "termo_encontrado": "feed_publico",
+                "titulo": titulo[:200],
+                "orgao": safe_str(item.get("buyer", "")),
+                "local_uf": local,
+                "objeto": texto_busca[:500],
+                "valor": "",
+                "data_publicacao": dt_pub.strftime("%Y-%m-%d") if dt_pub else "",
+                "data_fim_propostas": dt_fim.strftime("%Y-%m-%d") if dt_fim else "",
+                "link": link,
+                "modalidade": safe_str(item.get("disputeModeText", "")),
+                "id_externo": f"LICITANET-{safe_str(item.get('identifier', ''))}",
+                "document_links": json.dumps([safe_str(x.get("link", "")) for x in notices + (item.get("files", []) or []) if safe_str(x.get("link", ""))], ensure_ascii=False),
+                "document_names": json.dumps([safe_str(x.get("name", "")) for x in notices + (item.get("files", []) or []) if safe_str(x.get("name", ""))], ensure_ascii=False),
+                "required_documents": json.dumps(item.get("requestsClarification", []), ensure_ascii=False),
+                "raw_portal_payload": json.dumps(item, ensure_ascii=False),
+            })
+
+        if stop_early:
+            break
+        time.sleep(0.2)
+
+    tprint(f"  [Licitanet] {len(resultados)} licitações relevantes")
+    return resultados
+
+
+# ── Fonte 7: BLL ───────────────────────────────────────────────────────────
+
+def _bll_fetch_detail(link: str) -> str:
+    try:
+        resp = requests.get(link, headers=GENERIC_HEADERS, timeout=30)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+        return " ".join(soup.get_text(" ", strip=True).split())
+    except Exception:
+        return ""
+
+
+def _bll_fetch_json_table(action: str, param: str) -> List[dict]:
+    try:
+        encoded = requests.utils.quote(param, safe="")
+        url = f"https://bllcompras.com/Process/{action}?param1={encoded}"
+        resp = requests.get(url, headers={**GENERIC_HEADERS, "X-Requested-With": "XMLHttpRequest"}, timeout=30)
+        resp.raise_for_status()
+        data = resp.json() or {}
+        html_table = safe_str(data.get("html", ""))
+        if not html_table:
+            return []
+        soup = BeautifulSoup(html_table, "html.parser")
+        rows = soup.select("table tr")
+        if len(rows) < 2:
+            return []
+        headers = [remover_acentos(th.get_text(" ", strip=True).lower()) for th in rows[0].select("th")]
+        parsed: List[dict] = []
+        for tr in rows[1:]:
+            cols = tr.select("td")
+            if not cols:
+                continue
+            item = {}
+            for idx, td in enumerate(cols):
+                key = headers[idx] if idx < len(headers) else f"col_{idx}"
+                item[key] = td.get_text(" ", strip=True)
+                link_el = td.select_one("a[href]")
+                if link_el:
+                    item[f"{key}_link"] = link_el.get("href", "")
+            parsed.append(item)
+        return parsed
+    except Exception:
+        return []
+
+
+def _bll_extract_detail(link: str) -> Dict[str, Any]:
+    try:
+        resp = requests.get(link, headers=GENERIC_HEADERS, timeout=30)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+        text = " ".join(soup.get_text(" ", strip=True).split())
+        fields: Dict[str, Any] = {"detail_text": text}
+
+        for label in soup.select("label"):
+            name = remover_acentos(label.get_text(" ", strip=True).lower()).strip(" :")
+            if not name:
+                continue
+            value = ""
+            parent = label.parent
+            if parent:
+                control = parent.find(["input", "textarea", "select"])
+                if control:
+                    value = control.get("value", "") or control.get_text(" ", strip=True)
+            if value:
+                fields[name] = " ".join(value.split())
+
+        files_param = ""
+        docs_param = ""
+        match = re.search(r"ProcessFiles', \['([^']+)'\]", resp.text)
+        if match:
+            files_param = match.group(1)
+        match = re.search(r"ProcessDocuments', \['([^']+)'\]", resp.text)
+        if match:
+            docs_param = match.group(1)
+
+        files = _bll_fetch_json_table("ProcessFiles", files_param) if files_param else []
+        docs = _bll_fetch_json_table("ProcessDocuments", docs_param) if docs_param else []
+        fields["files"] = files
+        fields["documents"] = docs
+        return fields
+    except Exception:
+        return {"detail_text": ""}
+
+
+def fetch_bll(data_ini: datetime, data_fim: datetime) -> List[dict]:
+    """BLL - busca pública da primeira janela de processos + filtro por detalhe."""
+    tprint("\n[BLL] Buscando processos públicos...")
+    resultados: List[dict] = []
+    url = "https://bllcompras.com/Process/ProcessSearchPublic?param1=0"
+
+    try:
+        resp = requests.get(url, headers=GENERIC_HEADERS, timeout=45)
+        resp.raise_for_status()
+    except Exception as e:
+        tprint(f"  [ERRO BLL] {e}")
+        return resultados
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    rows = soup.select("#tableProcessDataBody tr")
+    tprint(f"  BLL: {len(rows)} processos públicos na janela inicial")
+
+    for tr in rows[:BLL_MAX_ITEMS]:
+        tds = [td.get_text(" ", strip=True) for td in tr.select("td")]
+        link_el = tr.select_one('a[href*="ProcessView"]')
+        if len(tds) < 8 or not link_el:
+            continue
+
+        dt_pub = _parse_date_flexible(safe_str(tds[6]), ["%d/%m/%Y %H:%M"])
+        if dt_pub:
+            if dt_pub < data_ini:
+                break
+            if dt_pub > data_fim:
+                continue
+
+        detail_link = f"https://bllcompras.com{link_el['href']}"
+        detail = _bll_extract_detail(detail_link)
+        detail_text = safe_str(detail.get("detail_text", ""))
+        if not detail_text or not texto_relacionado_termos(detail_text):
+            continue
+
+        tipo = inferir_tipo_busca(detail_text, detail_text, "iluminacao")
+        resultados.append({
+            "fonte": "BLL",
+            "tipo_busca": tipo,
+            "termo_encontrado": "processos_publicos",
+            "titulo": safe_str(tds[2])[:200],
+            "orgao": safe_str(tds[1]),
+            "local_uf": extrair_uf(safe_str(tds[4])),
+            "objeto": detail_text[:500],
+            "valor": extrair_valor_texto(detail_text),
+            "data_publicacao": dt_pub.strftime("%Y-%m-%d") if dt_pub else "",
+            "data_fim_propostas": (
+                _parse_date_flexible(safe_str(detail.get("fim rec. proposta", "")), ["%d/%m/%Y %H:%M"]).strftime("%Y-%m-%d")
+                if safe_str(detail.get("fim rec. proposta", "")) else ""
+            ),
+            "link": detail_link,
+            "modalidade": safe_str(tds[3]),
+            "id_externo": detail_link.rsplit("=", 1)[-1],
+            "document_links": json.dumps([
+                item.get("col_2_link") or item.get("nome do arquivo_link") or ""
+                for item in detail.get("files", [])
+                if item.get("col_2_link") or item.get("nome do arquivo_link")
+            ], ensure_ascii=False),
+            "document_names": json.dumps([
+                item.get("nome do arquivo", "") for item in detail.get("files", [])
+            ], ensure_ascii=False),
+            "required_documents": json.dumps(detail.get("documents", []), ensure_ascii=False),
+            "raw_portal_payload": json.dumps(detail, ensure_ascii=False),
+        })
+
+    tprint(f"  [BLL] {len(resultados)} licitações relevantes")
+    return resultados
+
+
 # ── Enriquecimento PNCP (valor) ─ PARALELO ────────────────────────────────
 
 def _enrich_single(r: dict) -> bool:
@@ -1741,15 +2029,17 @@ def main():
 
     t0 = time.time()
 
-    # Todas as 5 fontes em PARALELO
+    # Todas as fontes em paralelo
     todos: List[dict] = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         futures = {
             pool.submit(fetch_pncp, data_ini, data_fim): "PNCP",
             pool.submit(fetch_portal_compras, data_ini, data_fim): "Portal CP",
             pool.submit(fetch_dou, data_ini, data_fim): "DOU",
             pool.submit(fetch_compras_gov, data_ini, data_fim): "Compras.gov",
             pool.submit(fetch_querido_diario, data_ini, data_fim): "QD",
+            pool.submit(fetch_licitanet, data_ini, data_fim): "Licitanet",
+            pool.submit(fetch_bll, data_ini, data_fim): "BLL",
         }
         for future in as_completed(futures):
             nome = futures[future]

@@ -1,10 +1,25 @@
 # Secrets
 .env
 .enc
+.python-version
 
 # Python cache
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 
-# Local outputs
+# Virtualenvs
+.venv/
+venv/
+
+# Local outputs and generated data
+output/
 licitacoes_cityboy_*.csv
+licitacoes_cityboy_geral.csv
+licitacoes_citymagno_*.csv
+pipedrive_dedup_index.json
+*.log
+
+# Local-only legacy/internal files
+cityboymaster.py
